@@ -105,11 +105,11 @@ function tqAudioTransitions(opts) {
         if (keep && (c = covered(e))) { doEnd = false; skipped.push({ at: e, edge: "end", existing: c.name }); }
         if (opts.dryRun) { added += (doStart ? 1 : 0) + (doEnd ? 1 : 0); continue; }
         if (doStart) {
-          try { it.addTransition(trans, true, dur, "00:00:00:00", align, false, true); added++; }
+          try { if (it.addTransition(trans, true, dur, "00:00:00:00", align, false, true) === false) failed.push({ at: s, edge: "start", error: "refused (e.g. Custom Fade cannot be added by script)" }); else added++; }
           catch (err) { failed.push({ at: s, edge: "start", error: String(err) }); }
         }
         if (doEnd) {
-          try { it.addTransition(trans, false, dur, "00:00:00:00", align, false, true); added++; }
+          try { if (it.addTransition(trans, false, dur, "00:00:00:00", align, false, true) === false) failed.push({ at: e, edge: "end", error: "refused (e.g. Custom Fade cannot be added by script)" }); else added++; }
           catch (err2) { failed.push({ at: e, edge: "end", error: String(err2) }); }
         }
       }

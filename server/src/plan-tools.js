@@ -89,7 +89,8 @@ const FPS = args.fps || 30;
 const FT = (f) => ppro.TickTime.createWithTicks(String(Math.round(f) * (TPS / FPS)));
 const FR = (t) => Math.round(secs(t) * FPS);
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
-const stale = (e) => /no longer valid|locked access/i.test(String(e && e.message));
+// Right after a big edit a track listing can also hold null items for a moment (seen on a fresh clone): same cure.
+const stale = (e) => /no longer valid|locked access|properties of null/i.test(String(e && e.message));
 // Commit actions in their own lock (an action must be created and committed inside the same lockedAccess).
 function commit(p, label, build) {
   let ok = false;
@@ -216,7 +217,7 @@ export function registerPlanTools(server, bridge, { run, jsx, activate, tool }) 
 
   // ---------------------------------------------------------------- layout
   tool("ppro_set_layout",
-    "Layout pass on a placed edit in ONE call: enabled/disabled flag per clip on spec.layout_tracks (+ divider track), the split transforms of spec.split_transforms (Motion params and appended Transform effects) and the outro slide of spec.outro_slide (an extra Transform on spec.speaker_tracks clips between plan.D and plan.U). Clips that already carry extra effects are left alone, so it can be rerun.",
+    "Layout pass on a placed edit in ONE call: enabled/disabled flag per clip on spec.layout_tracks (+ divider track), the split transforms of spec.split_transforms (Motion params and appended Transform effects) and the outro slide of spec.outro_slide (an extra Transform on spec.speaker_tracks clips between plan.D and plan.U). A rerun always ends at the spec: missing Transforms are added, values set again; only clips with MORE effects than the spec (hand work) are left alone.",
     {
       sequence: z.string(),
       ...planArgs,
@@ -403,10 +404,15 @@ if (need.length) throw new Error("Project items not found: " + need.map((k) => a
 // 1. clear the plan's tracks
 let cleared = 0;
 if (clearTracks.length) {
-  const picks = [];
-  for (const t of clearTracks) { const x = TRK(t); const n = (await trackItems(seq, x.kind, x.i)).length; for (let j = 0; j < n; j++) picks.push({ kind: x.kind, track: x.i, index: j }); }
-  cleared = await removePicks("Plan: clear", picks, C.MediaType.ANY);
-  await fresh();
+  // A track listing read right after the sequence was opened can be short (8 clips at the tail of one track survived a
+  // clear on a fresh clone): clear again until every track reads empty.
+  for (let pass = 0; pass < 5; pass++) {
+    const picks = [];
+    for (const t of clearTracks) { const x = TRK(t); const n = (await trackItems(seq, x.kind, x.i)).length; for (let j = 0; j < n; j++) picks.push({ kind: x.kind, track: x.i, index: j }); }
+    if (!picks.length) break;
+    cleared += await removePicks("Plan: clear", picks, C.MediaType.ANY);
+    await fresh();
+  }
 }
 ms.clear = Date.now() - T0;
 
@@ -511,27 +517,30 @@ await retrying(async () => {
 });
 await commitPicks("Plan: layout flags", toggle.map((x) => ({ ...x, act: (ti) => ti.createSetDisabledAction(x.d) })));
 // 2. append Transform effects: the outro slide one first (speaker tracks, clips starting in [D, U]), then the split ones
-// ("tN" in spec.split_transforms -> N+1 Transforms on that track). A chain with more than Opacity+Motion already got
-// its effects (rerun): skip it.
+// ("tN" in spec.split_transforms -> N+1 Transforms on that track).
 const nSplit = (t) => { let n = 0; for (const op of SPLIT[t] || []) { const m = /^t(\d+)$/.exec(op.comp || ""); if (m) n = Math.max(n, Number(m[1]) + 1); } return n; };
 const tracks = [...new Set([...SPK, ...Object.keys(SPLIT)])];
 const inSlide = (t, f) => !!S && SPK.has(t) && f >= D && f <= U;
-let adds = [], skipped = 0; const fresh = new Set();
+// Idempotent: a chain with FEWER Transforms than the spec asks for gets the missing ones (also after a run that died
+// half way), a chain with exactly the spec's count gets the spec's values again, a chain with MORE is hand work and
+// is left alone. So a rerun always ends at the spec, whatever state an earlier run left.
+let adds = [], skipped = 0, appended = 0;
 await retrying(async () => {
   p = await getProject(); seq = await getSeq(p, args.sequence);
-  adds = []; skipped = 0; fresh.clear();
+  adds = []; skipped = 0;
   for (const t of tracks) { const x = TRK(t); for (const ti of await trackItems(seq, "V", x.i)) {
     const f = FR(await ti.getStartTime()); const count = (inSlide(t, f) ? 1 : 0) + nSplit(t);
     if (!count) continue;
-    const ch = await ti.getComponentChain(); if (ch.getComponentCount() > 2) { skipped++; continue; }
-    fresh.add(t + ":" + f);
-    for (let j = 0; j < count; j++) adds.push([ch, await ppro.VideoFilterFactory.createComponent("AE.ADBE Geometry2")]);
+    const ch = await ti.getComponentChain(); const have = ch.getComponentCount() - 2;
+    if (have > count) { skipped++; continue; }
+    for (let j = have; j < count; j++) adds.push([ch, await ppro.VideoFilterFactory.createComponent("AE.ADBE Geometry2")]);
   } }
   let okA = true;
   if (adds.length) p.lockedAccess(() => { okA = p.executeTransaction((ca) => { for (const [ch, c] of adds) ca.addAction(ch.createAppendComponentAction(c)); }, "Plan: transforms"); });
   if (!okA) throw new Error("Premiere rejected the transforms");
+  appended += adds.length;
 });
-// 3. values (only on chains that got their effects in this run)
+// 3. values on every chain that has exactly the spec's count
 const PF = (v) => new ppro.PointF(v[0], v[1]);
 const val = (v) => (Array.isArray(v) ? PF(v) : v);
 const prm = (c, op) => { if (op.param === undefined) return c.getParam(op.param_index); for (let j = 0; j < c.getParamCount(); j++) if (c.getParam(j).displayName === op.param) return c.getParam(j); throw new Error("param " + op.param); };
@@ -540,10 +549,11 @@ await retrying(async () => {
   p = await getProject(); seq = await getSeq(p, args.sequence);
   rows = [];
   for (const t of tracks) { const x = TRK(t); for (const ti of await trackItems(seq, "V", x.i)) {
-    const f = FR(await ti.getStartTime()); if (!fresh.has(t + ":" + f)) continue;
+    const f = FR(await ti.getStartTime());
     const slide = inSlide(t, f), ch = await ti.getComponentChain();
-    if (ch.getComponentCount() !== 2 + (slide ? 1 : 0) + nSplit(t)) continue;
-    rows.push({ ch, t, f, slide, fin: FR(await ti.getInPoint()) });
+    if (!(slide || nSplit(t)) || ch.getComponentCount() !== 2 + (slide ? 1 : 0) + nSplit(t)) continue;
+    let tv = false; if (slide) { try { tv = await prm(ch.getComponentAtIndex(2), { param: "Position" }).isTimeVarying(); } catch (e) { tv = false; } }
+    rows.push({ ch, t, f, slide, tv, fin: FR(await ti.getInPoint()) });
   } }
   let ok = !rows.length;
   if (rows.length) p.lockedAccess(() => { ok = p.executeTransaction((ca) => {
@@ -551,8 +561,8 @@ await retrying(async () => {
     for (const r of rows) { const ch = r.ch; let idx = 2;
       if (r.slide) { const pos = prm(ch.getComponentAtIndex(idx++), { param: "Position" });
         const kf = (fr, v) => { const k = pos.createKeyframe(PF(v)); k.position = FT(fr); return k; };
-        if (r.f === D) { ca.addAction(pos.createSetTimeVaryingAction(true)); ca.addAction(pos.createAddKeyframeAction(kf(r.fin, S.rest))); ca.addAction(pos.createAddKeyframeAction(kf(r.fin + S.frames, S.down))); }
-        else if (r.f === U) { ca.addAction(pos.createSetTimeVaryingAction(true)); ca.addAction(pos.createAddKeyframeAction(kf(r.fin, S.up_from))); ca.addAction(pos.createAddKeyframeAction(kf(r.fin + S.frames, S.rest))); }
+        if (r.f === D) { if (!r.tv) { ca.addAction(pos.createSetTimeVaryingAction(true)); ca.addAction(pos.createAddKeyframeAction(kf(r.fin, S.rest))); ca.addAction(pos.createAddKeyframeAction(kf(r.fin + S.frames, S.down))); } }
+        else if (r.f === U) { if (!r.tv) { ca.addAction(pos.createSetTimeVaryingAction(true)); ca.addAction(pos.createAddKeyframeAction(kf(r.fin, S.up_from))); ca.addAction(pos.createAddKeyframeAction(kf(r.fin + S.frames, S.rest))); } }
         else set(pos, S.down); }
       for (const op of SPLIT[r.t] || []) {
         const m = /^t(\d+)$/.exec(op.comp || ""), comp = op.comp === "motion" ? ch.getComponentAtIndex(1) : ch.getComponentAtIndex(idx + Number(m[1]));
@@ -561,7 +571,7 @@ await retrying(async () => {
   }, "Plan: transform values"); });
   if (!ok) throw new Error("Premiere rejected the transform values");
 });
-return { sequence: args.sequence, toggled: toggle.length, unmatched, appended: adds.length, valued_clips: rows.length, skipped_already_done: skipped, ms: Date.now() - T0 };
+return { sequence: args.sequence, toggled: toggle.length, unmatched, appended, valued_clips: rows.length, skipped_hand_edited: skipped, ms: Date.now() - T0 };
 `;
 
 const NESTS_BODY = String.raw`
