@@ -165,6 +165,43 @@ await call("ppro_save_project");
   expect(mk.added === 2 && mk.colored === 2, "set_markers_from_json: markers + colors");
   const io = await call("ppro_place_intro_outro", A, { show: 200 });
   expect(io.placed && io.placed.length === 2 && seq.v[12].items.length === 1 && seq.v[13].items.length === 1, "place_intro_outro: spec.nests placed on their tracks");
+  // the same intro/outro as loose clips (plan.loose): replaces the nests, effects and fades come after the placing
+  { P._addClip("Intro.mov", 300, bin, "va"); P._addClip("Music.wav", 300, bin, "a"); P._addSequence("Code nest", bin);
+    const kf = (v) => ({ keyframes: v });
+    const loose = [
+      { item: "Code nest", track: "V14", s: 100, in: 0, out: 20, d: 20, effects: [
+        { match: "AE.ADBE Geometry2", name: "Transform", params: { Position: kf([[0, [0.5, 0.5]], [10, [-0.4, 0.5]]]) } },
+        { match: "AE.ADBE Geometry2", name: "Transform", params: { "Scale Height": 50, "#2": false } }] },
+      { item: "Intro.mov", track: "V13", s: 10, in: 0, out: 60, d: 60, fades: [{ edge: "start", frames: 18, name: "Cross Dissolve" }, { edge: "end", frames: 7, name: "Cross Dissolve (Legacy)" }] },
+      { item: "Music.wav", track: "A4", s: 0, in: 15, out: 90, d: 75, fades: [{ edge: "start", frames: 18, name: "Custom Fade" }], effects: [
+        { match: "Internal Volume Stereo", name: "Volume", built_in: true, params: { Level: kf([[15, 0], [45, 0.08]]) } },
+        { match: "audio:EQ", name: "EQ", params: { Gain: 0.2, "#1": true, Nope: 1 } }] },
+    ];
+    const names = ["Intro nest", "Outro nest", "Code nest", "Intro.mov", "Music.wav"], shellTracks = ["V13", "V14", "A3", "A4"];
+    const lp = path.join(work, "plan_loose.json"), bp = path.join(work, "plan_back.json");
+    fs.writeFileSync(lp, JSON.stringify({ ...plan, intro_nest: null, outro_nest: null, loose, spec: { ...spec, nests: [], remove_before_nests: { names, tracks: shellTracks } } }));
+    fs.writeFileSync(bp, JSON.stringify({ ...plan, spec: { ...spec, remove_before_nests: { names, tracks: shellTracks } } }));
+    const count = (tracks) => tracks.reduce((n, t) => n + t.items.length, 0);
+    const dlg = count(seq.a.slice(0, 2)), pic = count(seq.v.slice(0, 12));
+    for (const round of [1, 2]) {
+      const lo = await call("ppro_place_intro_outro", { sequence: "EP99 test", plan_file: lp }, { show: round === 1 ? 300 : 0 });
+      const L = lo.loose || {};
+      expect(lo.removed === (round === 1 ? 4 : 3) && L.placed === 3, "loose intro/outro (run " + round + "): what was there is removed, 3 clips placed");
+      const v13 = seq.v[12].items, v14 = seq.v[13].items, a4 = seq.a[3].items;
+      expect(v13.length === 1 && v13[0].clip.name === "Intro.mov" && Math.abs(v13[0].start - 10 / 30) < 1e-6 && Math.abs(v13[0].dur - 2) < 1e-6, "loose: video clip at its plan position on V13");
+      expect(a4.length === 1 && a4[0].clip.name === "Music.wav" && Math.abs(a4[0].inP - 0.5) < 1e-6 && seq.a[2].items.length === 0 && L.stripped === 2, "loose: audio clip on A4 from its source in-point; the audio the .mov and the nest brought is removed again");
+      expect(count(seq.a.slice(0, 2)) === dlg && count(seq.v.slice(0, 12)) === pic, "loose: dialogue and picture tracks untouched");
+      const ch = v14[0].chain.comps, tA = ch[2] && ch[2].params.find((x) => x.displayName === "Position"), tB = ch[3] && ch[3].params.find((x) => x.displayName === "Scale Height");
+      expect(ch.length === 4 && tA.tv && tA.kfs.length === 2 && tA.kfs[1].value.value.x === -0.4 && tB.value === 50 && ch[3].params[2].value === false, "loose: two Transforms on the overlay, keyframes on the first, values (by name and by #index) on the second");
+      const ac = a4[0].chain.comps, lv = ac[0].params[1], eq = ac[1];
+      expect(ac.length === 2 && lv.tv && lv.kfs.length === 2 && Math.abs(lv.kfs[1].position.seconds - 1.5) < 1e-6 && eq.params[0].value === 0.2 && eq.params[0].tv === false && eq.params[1].value === true, "loose: volume ramp keyframes at source frames; audio effect added with its values, stopwatches off");
+      expect(L.problems.length === 1 && /Nope/.test(L.problems[0]) && L.values === 6, "loose: a value Premiere does not know is reported, the others are still set");
+      const tr = seq.v[12].transitions.slice(-2);
+      expect(L.dissolves === 2 && tr[0].start && tr[0].match === "AE.AE_Impact_Dissolve" && Math.abs(tr[0].dur - 0.6) < 1e-6 && !tr[1].start && tr[1].match === "AE.ADBE Cross Dissolve New", "loose: dissolve in at the clip start, dissolve out at its end, each with its own length and kind");
+      expect(lo.audio_fades && lo.audio_fades.failed.length === 0, "loose: audio fades requested last (QE side is not simulated)");
+    }
+    await call("ppro_place_intro_outro", { sequence: "EP99 test", plan_file: bp }, { show: 0 });   // back to the nests for the checks below
+  }
   const rd = await call("ppro_read_timeline", { sequence: "EP99 test", effects: true, keyframes: true, transitions: true, out_file: path.join(work, "read.json") }, { show: 200 });
   const full = JSON.parse(fs.readFileSync(path.join(work, "read.json"), "utf8"));
   const v9 = full.video[8].clips[0], v10 = full.video[9].clips[0];

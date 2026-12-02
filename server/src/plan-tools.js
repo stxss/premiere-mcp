@@ -8,6 +8,7 @@
 //         clear_tracks, keep_markers, strip_audio_of, divider:{track,item}|null, layout_transition:{id,frames,alignment},
 //         speaker_tracks, split_transforms:{track:[{comp:"motion"|"tN", param|param_index, value}]},
 //         outro_slide:{frames,rest,down,up_from}|null, nests:[{key,name,track,audio_track,level_db}],
+//         loose_fades:{video,audio}|absent (plan.loose = [{item,track,s,in,out,d,effects,fades}] replaces a nest),
 //         remove_before_nests:{names,tracks}, park_sequence|null, template_sequences }
 // Track names: "V<n>" = video track n-1, "A<n>" = audio track n-1.
 import fs from "node:fs";
@@ -295,7 +296,7 @@ export function registerPlanTools(server, bridge, { run, jsx, activate, tool }) 
 
   // ---------------------------------------------------------------- nests (intro / outro ...)
   tool("ppro_place_intro_outro",
-    "Place the plan's nested sequences (spec.nests: e.g. intro and outro) in ONE call: first remove spec.remove_before_nests (old shell items and earlier nest instances on those tracks), then for each nest place that sequence trimmed to plan[key] = {s,i,d} on its video track (audio on its audio_track), then set its audio level (level_db, through the CEP helper).",
+    "Place the intro and outro in ONE call. Loose pieces (plan.loose, from the show's intro/outro recipe): remove what is there, overwrite every clip at its final position, then add effects and volume keyframes, video dissolves and, last, the audio fades. Nested sequences (spec.nests): first remove spec.remove_before_nests (old shell items and earlier nest instances on those tracks), then for each nest place that sequence trimmed to plan[key] = {s,i,d} on its video track (audio on its audio_track), then set its audio level (level_db, through the CEP helper).",
     {
       sequence: z.string(),
       ...planArgs,
@@ -307,12 +308,31 @@ export function registerPlanTools(server, bridge, { run, jsx, activate, tool }) 
         const v = trackOf(n.track), au = n.audio_track ? trackOf(n.audio_track) : { i: 0 };
         return { ...n, ...plan[n.key], vi: v.i, ai: au.i };
       });
-      if (!nests.length) throw new Error("No nests to place (spec.nests with plan keys)");
+      // loose pieces (plan.loose): the same intro/outro as plain clips. Everything is placed first; effects, volume ramps,
+      // dissolves and audio fades are added afterwards (no scripted move carries a transition, so nothing moves later).
+      const loose = (plan.loose || []).map((c) => { const t = trackOf(c.track); return { ...c, kind: t.kind, ti: t.i }; });
+      if (!nests.length && !loose.length) throw new Error("Nothing to place (spec.nests with plan keys, or plan.loose)");
       const rb = spec.remove_before_nests || { names: [], tracks: [] };
       const t0 = Date.now();
       const placed = await parked(a.sequence, spec, () => run("place_nests", {
-        sequence: a.sequence, nests, fps: plan.fps || spec.fps || 30, remove_names: rb.names || [], remove_tracks: (rb.tracks || []).map(trackOf),
+        sequence: a.sequence, nests, loose, fps: plan.fps || spec.fps || 30, remove_names: rb.names || [], remove_tracks: (rb.tracks || []).map(trackOf),
+        dissolve: (spec.loose_fades && spec.loose_fades.video) || null,
       }, COMMON + NESTS_BODY));
+      // audio fades last, through QE (one call per track so an edge on another track at the same time is not touched).
+      // "Custom Fade" cannot be added by script: those become spec.loose_fades.audio (default Constant Power).
+      let audio_fades;
+      if (loose.some((c) => c.kind === "A" && (c.fades || []).length)) {
+        const fps = plan.fps || spec.fps || 30, def = (spec.loose_fades && spec.loose_fades.audio) || "Constant Power";
+        const by = {};
+        for (const c of loose) if (c.kind === "A") for (const f of c.fades || [])
+          (by[c.ti] = by[c.ti] || []).push({ t: (f.edge === "start" ? c.s : c.s + c.d) / fps, frames: Math.min(99, f.frames), transition: !f.name || /custom/i.test(f.name) ? def : f.name });
+        await activate(a.sequence);
+        audio_fades = { applied: 0, unmatched: [], failed: [] };
+        for (const ti of Object.keys(by)) {
+          const r = await jsx("loose_fades", `tqAudioEdges(${JSON.stringify({ sequence: a.sequence, tracks: [Number(ti)], edges: by[ti], transition: def, alignment: 0.5, replaceExisting: true })})`);
+          audio_fades.applied += (r && r.applied) || 0; audio_fades.unmatched.push(...((r && r.unmatched) || []).map((t) => "A" + (Number(ti) + 1) + "@" + t)); audio_fades.failed.push(...((r && r.failed) || []));
+        }
+      }
       const levels = {};
       for (const n of nests) { const db = a.nest_level_db ?? n.level_db; if (db !== undefined && db !== null) levels[n.name] = db; }
       let level_set = [];
@@ -327,7 +347,7 @@ export function registerPlanTools(server, bridge, { run, jsx, activate, tool }) 
             for (var m = 0; m < c.components.numItems; m++) { var comp = c.components[m]; if (comp.displayName !== "Volume") continue;
               for (var q = 0; q < comp.properties.numItems; q++) if (comp.properties[q].displayName === "Level") { comp.properties[q].setValue(lv, true); done.push("A" + (t + 1) + " " + c.name + " " + L[c.name] + " dB"); } } } }
         return done; })`);
-      return { ...placed, level_set, ms_total: Date.now() - t0 };
+      return { ...placed, level_set, ...(audio_fades ? { audio_fades } : {}), ms_total: Date.now() - t0 };
     });
 
   // ---------------------------------------------------------------- read
@@ -599,7 +619,93 @@ for (const n of args.nests) {
   });
   placed.push({ name: n.name, start: n.s / FPS, dur: n.d / FPS });
 }
-return { removed, placed, ms_place: Date.now() - T0 };
+// ---- loose pieces: 1. place all, 2. strip what an item brought onto the other medium, 3. effects + keyframes, 4. dissolves
+const loose = args.loose || [];
+const L = { placed: 0, stripped: 0, effects_added: 0, values: 0, keyframes: 0, dissolves: 0, problems: [] };
+if (loose.length) {
+  const overlaps = async (seq, kind, i, c) => { for (const ti of await trackItems(seq, kind, i)) { if (FR(await ti.getStartTime()) < c.s + c.d && FR(await ti.getEndTime()) > c.s) return true; } return false; };
+  // the other medium of an item (audio of a .mov, video of an AV file) goes to a track that is empty there and is removed again
+  const freeTrack = async (seq, kind, c) => { const n = kind === "V" ? await seq.getVideoTrackCount() : await seq.getAudioTrackCount();
+    for (let i = n - 1; i >= 0; i--) if (!(await overlaps(seq, kind, i, c))) return i;
+    throw new Error("no empty " + (kind === "V" ? "video" : "audio") + " track at " + c.s + " for " + c.item); };
+  // index of a placed clip on its track (by start frame and name), read fresh
+  const find = async (seq, kind, i, c) => { const its = await trackItems(seq, kind, i); for (let x = 0; x < its.length; x++) if (FR(await its[x].getStartTime()) === c.s && (await its[x].getName()) === c.item) return { index: x, ti: its[x] }; return null; };
+  let items = null;
+  for (const c of loose) {
+    await retrying(async (a) => {
+      const p = await getProject(); const seq = await getSeq(p, args.sequence); const ed = ppro.SequenceEditor.getEditor(seq);
+      if (!items || a) items = (await walk(p)).items;
+      const f = items.find((x) => x.name === c.item && x.kind !== "bin"); if (!f) throw new Error(c.item + " not in project");
+      c.other = await freeTrack(seq, c.kind === "V" ? "A" : "V", c);
+      const vi = c.kind === "V" ? c.ti : c.other, ai = c.kind === "A" ? c.ti : c.other;
+      let ok = true;
+      p.lockedAccess(() => {
+        const ci = ppro.ClipProjectItem.cast(f.item);
+        ok = p.executeTransaction((ca) => ca.addAction(ci.createSetInOutPointsAction(FT(c.in), FT(c.out))), "io")
+          && p.executeTransaction((ca) => ca.addAction(ed.createOverwriteItemAction(f.item, FT(c.s), vi, ai)), "Plan: place " + c.item)
+          && p.executeTransaction((ca) => ca.addAction(ci.createClearInOutPointsAction()), "clear io");
+      });
+      if (!ok) throw new Error("Premiere rejected placing " + c.item);
+    });
+    L.placed++;
+    // strip right away: a later clip placed over that spot must find the track as it was
+    let pick = null; const ok = c.kind === "V" ? "A" : "V";
+    await retrying(async () => { const seq = await getSeq(await getProject(), args.sequence); const h = await find(seq, ok, c.other, c); pick = h && { kind: ok, track: c.other, index: h.index }; });
+    if (pick) L.stripped += await removePicks("Plan: strip " + c.item, [pick], ok === "A" ? C.MediaType.AUDIO : C.MediaType.VIDEO);
+  }
+  // effects: the n-th recipe effect with a match name is the n-th component with that match name; missing ones are appended
+  const PF = (v) => new ppro.PointF(v[0], v[1]);
+  const val = (v) => (Array.isArray(v) ? PF(v) : v);
+  const prmOf = (comp, key) => { if (/^#\d+$/.test(key)) return comp.getParam(Number(key.slice(1))); for (let j = 0; j < comp.getParamCount(); j++) if (comp.getParam(j).displayName === key) return comp.getParam(j); return null; };
+  const matches = async (ch) => { const m = []; for (let k = 0; k < ch.getComponentCount(); k++) m.push(await ch.getComponentAtIndex(k).getMatchName()); return m; };
+  for (const c of loose) {
+    if (!(c.effects || []).length) continue;
+    await retrying(async () => {
+      const p = await getProject(); const seq = await getSeq(p, args.sequence);
+      const h = await find(seq, c.kind, c.ti, c); if (!h) throw new Error(c.item + " not found after placing");
+      const ch = await h.ti.getComponentChain(); const have = await matches(ch); const seen = {}; const adds = [];
+      for (const e of c.effects) { const n = (seen[e.match] = (seen[e.match] || 0) + 1);
+        if (have.filter((m) => m === e.match).length + adds.filter((x) => x.match === e.match).length >= n) continue;
+        if (e.built_in) { L.problems.push(c.item + ": no built-in " + e.name); continue; }
+        adds.push({ match: e.match, comp: c.kind === "V" ? await ppro.VideoFilterFactory.createComponent(e.match) : await ppro.AudioFilterFactory.createComponentByDisplayName(e.name, h.ti) });
+      }
+      if (adds.length) { let okA = true; p.lockedAccess(() => { okA = p.executeTransaction((ca) => { for (const x of adds) ca.addAction(ch.createAppendComponentAction(x.comp)); }, "Plan: effects " + c.item); }); if (!okA) throw new Error("Premiere rejected the effects of " + c.item); L.effects_added += adds.length; }
+    });
+    await retrying(async () => {
+      const p = await getProject(); const seq = await getSeq(p, args.sequence);
+      const h = await find(seq, c.kind, c.ti, c); const ch = await h.ti.getComponentChain(); const have = await matches(ch);
+      const seen = {}; const ops = [];
+      for (const e of c.effects) { const n = (seen[e.match] = (seen[e.match] || 0) + 1); let idx = -1, k = 0;
+        for (let x = 0; x < have.length; x++) if (have[x] === e.match && ++k === n) idx = x;
+        if (idx < 0) continue;
+        for (const key of Object.keys(e.params || {})) ops.push({ idx, key, v: e.params[key], tvOff: c.kind === "A" && !e.built_in, label: c.item + " / " + e.name + " / " + key });
+      }
+      const one = (ca, o) => { const pr = prmOf(ch.getComponentAtIndex(o.idx), o.key); if (!pr) throw new Error("no such value");
+        if (o.v && o.v.keyframes) { ca.addAction(pr.createSetTimeVaryingAction(true)); for (const [fr, v] of o.v.keyframes) { const kf = pr.createKeyframe(val(v)); kf.position = FT(fr); ca.addAction(pr.createAddKeyframeAction(kf)); } }
+        else { if (o.tvOff) ca.addAction(pr.createSetTimeVaryingAction(false));   // a new audio effect arrives with every stopwatch on
+          ca.addAction(pr.createSetValueAction(pr.createKeyframe(val(o.v)), true)); } };
+      let all = false, err = null;
+      p.lockedAccess(() => { try { all = p.executeTransaction((ca) => { for (const o of ops) one(ca, o); }, "Plan: values " + c.item); } catch (e) { err = e; } });
+      if (err && stale(err)) throw err;
+      if (!all) {   // one value Premiere does not take must not cost the others: set them one by one and name the refused ones
+        for (const o of ops) { let ok1 = false, e1 = null; p.lockedAccess(() => { try { ok1 = p.executeTransaction((ca) => one(ca, o), "Plan: value"); } catch (e) { e1 = e; } });
+          if (e1 && stale(e1)) throw e1;
+          if (!ok1) L.problems.push(o.label + ": " + (e1 ? e1.message.split("\n")[0] : "refused")); else { L.values++; if (o.v && o.v.keyframes) L.keyframes += o.v.keyframes.length; } }
+      } else { L.values += ops.length; for (const o of ops) if (o.v && o.v.keyframes) L.keyframes += o.v.keyframes.length; }
+    });
+  }
+  // video dissolves at clip starts / ends
+  const vf = [];
+  const VT = { "Cross Dissolve": "AE.AE_Impact_Dissolve", "Cross Dissolve (Legacy)": "AE.ADBE Cross Dissolve New", "Blur Dissolve": "AE.AE_Impact_Blur_dissolve" };
+  let known = null; try { known = new Set(await ppro.TransitionFactory.getVideoTransitionMatchNames()); } catch (e) { known = null; }
+  const vmatch = (f) => { const m = f.match || VT[f.name] || args.dissolve || "AE.ADBE Cross Dissolve New"; return !known || known.has(m) ? m : "AE.ADBE Cross Dissolve New"; };
+  await retrying(async () => { const seq = await getSeq(await getProject(), args.sequence); vf.length = 0;
+    for (const c of loose) { if (c.kind !== "V") continue; for (const f of c.fades || []) { const h = await find(seq, "V", c.ti, c); if (!h) throw new Error(c.item + " not found after placing"); vf.push({ kind: "V", track: c.ti, index: h.index, f }); } } });
+  L.dissolves = await commitPicks("Plan: intro/outro dissolves", vf.map((x) => ({ ...x,
+    prep: () => ppro.TransitionFactory.createVideoTransition(vmatch(x.f)),
+    act: (ti, tr) => { const o = new ppro.AddTransitionOptions(); const st = x.f.edge === "start"; o.setApplyToStart(st); o.setDuration(ppro.TickTime.createWithTicks(String(x.f.frames * (TPS / FPS)))); o.setForceSingleSided(true); o.setTransitionAlignment(st ? 0 : 1); return ti.createAddVideoTransitionAction(tr, o); } })));
+}
+return { removed, placed, ...(loose.length ? { loose: L } : {}), ms_place: Date.now() - T0 };
 `;
 
 const VTRANS_BODY = String.raw`
@@ -670,7 +776,7 @@ async function chainOf(ti) {
       let tv = false; try { tv = await prm.isTimeVarying(); } catch (e) { /* ignore */ }
       if (tv && args.keyframes) {
         const kfs = []; try { for (const t of await prm.getKeyframeListAsTickTimes()) { const k = await prm.getKeyframePtr(t); let v = k.value && k.value.value; if (v && typeof v === "object") v = "x" in v ? [v.x, v.y] : ("0" in v ? [v[0], v[1]] : String(v)); kfs.push([FR(t), v]); } } catch (e) { kfs.push("unreadable: " + e.message); }
-        o.params[key] = { keyframes: kfs };
+        o.params[key] = kfs.length ? { keyframes: kfs } : await valueOf(prm);   // stopwatch on but no keyframe: a plain value
       } else o.params[key] = tv ? { timeVarying: true, start: await valueOf(prm) } : await valueOf(prm);
     }
     out.push(o);

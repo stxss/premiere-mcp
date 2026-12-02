@@ -72,7 +72,7 @@ class Param {
   constructor(displayName, value) { this.displayName = displayName; this.value = value; this.tv = false; this.kfs = []; }
   createKeyframe(v) { return { value: { value: v }, position: TickTime.TIME_ZERO }; }
   createSetValueAction(kf) { return () => { this.value = kf.value.value; }; }
-  createSetTimeVaryingAction(b) { return () => { this.tv = b; }; }
+  createSetTimeVaryingAction(b) { return () => { this.tv = b; if (!b) this.kfs = []; }; }
   createAddKeyframeAction(kf) { return () => this.kfs.push(kf); }
   async isTimeVarying() { return this.tv; }
   async getStartValue() { return { value: { value: this.value } }; }
@@ -82,24 +82,27 @@ class Param {
 const PARAMS = {
   "AE.ADBE Opacity": [["Opacity", 100]],
   "AE.ADBE Motion": [["Position", new PointF(0.5, 0.5)], ["Scale", 100], ["Crop Left", 0], ["Crop Right", 0]],
+  "Internal Volume Stereo": [["Mute", false], ["Level", 0.17782793939113617]],
+  "audio:EQ": [["Gain", 0.5], ["On", false]],
   "AE.ADBE Geometry2": [["Anchor Point", new PointF(0.5, 0.5)], ["Position", new PointF(0.5, 0.5)], ["Uniform Scale", true], ["Scale Height", 100], ["Scale Width", 100]],
 };
 class Component {
-  constructor(match) { this.match = match; this.params = (PARAMS[match] || []).map(([n, v]) => new Param(n, v)); }
+  constructor(match) { this.match = match; this.params = (PARAMS[match] || []).map(([n, v]) => new Param(n, v));
+    if (match.startsWith("audio:")) for (const p of this.params) p.tv = true; }   // like Premiere: a new audio effect has every stopwatch on
   async getMatchName() { return this.match; }
   async getDisplayName() { return this.match.split(" ").pop(); }
   getParamCount() { return this.params.length; }
   getParam(i) { return this.params[i]; }
 }
 class Chain {
-  constructor() { this.comps = [new Component("AE.ADBE Opacity"), new Component("AE.ADBE Motion")]; }
+  constructor(audio) { this.comps = audio ? [new Component("Internal Volume Stereo")] : [new Component("AE.ADBE Opacity"), new Component("AE.ADBE Motion")]; }
   getComponentCount() { return this.comps.length; }
   getComponentAtIndex(i) { return this.comps[i]; }
   createAppendComponentAction(c) { return () => this.comps.push(c); }
 }
 
 class TrackItem {
-  constructor(clip, start, inP, dur, track) { Object.assign(this, { clip, start, inP, dur, track, disabled: false, chain: new Chain() }); }
+  constructor(clip, start, inP, dur, track) { Object.assign(this, { clip, start, inP, dur, track, disabled: false, chain: new Chain(!!track && /^A/.test(track.name)) }); }
   async getName() { return this.clip.name; }
   async getStartTime() { return new TickTime(this.start); }
   async getEndTime() { return new TickTime(this.start + this.dur); }
@@ -109,7 +112,7 @@ class TrackItem {
   async getProjectItem() { return this.clip; }
   async getComponentChain() { return this.chain; }
   createSetDisabledAction(b) { return () => { this.disabled = b; }; }
-  createAddVideoTransitionAction(tr, o) { return () => this.track.transitions.push({ match: tr.match, at: this.start + this.dur, dur: o.dur }); }
+  createAddVideoTransitionAction(tr, o) { return () => this.track.transitions.push({ match: tr.match, at: o.start ? this.start : this.start + this.dur, dur: o.dur, start: !!o.start }); }
 }
 class Track {
   constructor(name) { this.name = name; this.items = []; this.transitions = []; }
@@ -203,8 +206,9 @@ export function createMockPpro(mediaPath, mediaDuration) {
     Marker: { MARKER_TYPE_COMMENT: "Comment", MARKER_TYPE_CHAPTER: "Chapter" },
     TrackItemSelection: { createEmptySelection: (cb) => { cb(new Selection()); return true; } },
     VideoFilterFactory: { createComponent: async (m) => new Component(m) },
-    TransitionFactory: { createVideoTransition: async (m) => ({ match: m }) },
-    AddTransitionOptions: class { setApplyToStart() {} setDuration(d) { this.dur = d.seconds; } setForceSingleSided() {} setTransitionAlignment() {} },
+    AudioFilterFactory: { createComponentByDisplayName: async (n) => new Component("audio:" + n) },
+    TransitionFactory: { createVideoTransition: async (m) => ({ match: m }), getVideoTransitionMatchNames: async () => ["AE.ADBE Cross Dissolve New", "AE.AE_Impact_Dissolve"] },
+    AddTransitionOptions: class { setApplyToStart(b) { this.start = b; } setDuration(d) { this.dur = d.seconds; } setForceSingleSided() {} setTransitionAlignment() {} },
     SequenceEditor: {
       getEditor: (seq) => ({
         // in/out are read when the action RUNS (like Premiere 26.5)
@@ -212,7 +216,7 @@ export function createMockPpro(mediaPath, mediaDuration) {
           if (item.mediaPath && item.mediaPath.endsWith(".srt")) { seq.captions += 1; return; }
           const inP = item.inP ?? 0, dur = (item.outP ?? item.duration) - inP;
           if (item.media.includes("v")) seq.v[v].overwrite(new TrackItem(item, time.seconds, inP, dur, seq.v[v]));
-          if (item.media === "a" || (item.seq && item.media.includes("a"))) seq.a[a].overwrite(new TrackItem(item, time.seconds, inP, dur, seq.a[a]));
+          if (item.media === "a" || item.media === "va" || (item.seq && item.media.includes("a"))) seq.a[a].overwrite(new TrackItem(item, time.seconds, inP, dur, seq.a[a]));
         },
         createRemoveItemsAction: (sel) => {
           if (!sel.items.length) throw new Error("The script object is no longer valid.");
